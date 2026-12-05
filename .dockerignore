@@ -4,5 +4,6 @@ __pycache__/
 .env
 whatsapp-bridge/
 data/pending_3c_sync.json
+data/ops_telemetry.json
 **/~$*
 ~$*

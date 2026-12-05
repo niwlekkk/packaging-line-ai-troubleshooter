@@ -17,6 +17,7 @@ KB_DIR = DATA_DIR / "knowledge_base"
 SAMPLE_PPQ_PATH = DATA_DIR / "sample_ppq_spec.md"
 LOGS_PATH = DATA_DIR / "maintenance_logs.json"
 PENDING_3C_PATH = DATA_DIR / "pending_3c_sync.json"
+OPS_TELEMETRY_PATH = DATA_DIR / "ops_telemetry.json"
 
 DEFAULT_3C_PATH = os.getenv(
     "THREE_C_EXCEL_PATH",
@@ -26,6 +27,30 @@ THREE_C_SHEET_NAME = "3C Sigmation"
 GCS_BUCKET = os.getenv("GCS_BUCKET", "").strip()
 GCS_3C_BLOB = os.getenv("GCS_3C_BLOB", "3c/hackathon packaging 3c list.xlsx").strip()
 GCS_KB_PREFIX = os.getenv("GCS_KB_PREFIX", "knowledge_base/").strip()
+GCS_OPS_BLOB = os.getenv("GCS_OPS_BLOB", "ops/ops_telemetry.json").strip()
+
+TECHNICIAN_ROSTER: dict[str, dict[str, str]] = {
+    "OP-101": {"name": "Alex (Operator)", "tier": "L1 Operator", "pin": "1111"},
+    "OP-102": {"name": "Mei (Operator)", "tier": "L1 Operator", "pin": "1112"},
+    "TC-204": {"name": "Priya (Lead Tech)", "tier": "L2 Technician", "pin": "2222"},
+    "EN-309": {"name": "Sam (Process Eng)", "tier": "L3 Engineer", "pin": "3333"},
+}
+
+OFF_TOPIC_KEYWORDS = {
+    "weather", "recipe", "joke", "poem", "bitcoin", "crypto", "stock",
+    "movie", "netflix", "homework", "essay", "horoscope", "lyrics",
+    "tiktok", "football", "soccer", "lottery", "dating", "vacation",
+}
+DOMAIN_KEYWORDS = {
+    "box", "tray", "glue", "seal", "tear", "flap", "nozzle", "hose", "tank",
+    "pressure", "temp", "temperature", "holding", "conveyor", "jam", "crash",
+    "skew", "leak", "string", "ppq", "3c", "line", "sigmation", "f-box",
+    "s-box", "sipp", "perforation", "sensor", "robot", "fixed", "pass", "fail",
+    "step", "clean", "clog", "loto", "defect", "carton", "dispense", "close",
+}
+
+MAX_CALLS_PER_TECH_PER_HOUR = 15
+DEFAULT_SHIFT_TOKEN_BUDGET = 150_000
 
 # Validated Sigmation PPQ limits (Table 4: Process Challenge Conditions)
 PPQ_LIMITS = {
@@ -82,8 +107,13 @@ class PackagingContext:
             self._gcs_pull_knowledge_base()
             self.reload_knowledge_base()
             self._gcs_pull_3c()
+            self._gcs_pull_ops()
         if self.three_c_path is not None and self.three_c_path.exists():
             self.reload_3c_from_disk(force=True)
+        self.shift_token_budget: int = DEFAULT_SHIFT_TOKEN_BUDGET
+        self.active_badge_id: str = "OP-101"
+        self.active_incident_id: str | None = None
+        self.ops_data: dict[str, Any] = self._load_ops_data()
 
     # --- Optional Google Cloud Storage Sync (active when GCS_BUCKET env var is set) ---
     def _get_gcs_bucket(self):
@@ -135,6 +165,241 @@ class PackagingContext:
         blob = bucket.blob(f"{GCS_KB_PREFIX}{Path(filename).name}")
         if blob.exists():
             blob.delete()
+
+    def _gcs_pull_ops(self) -> None:
+        bucket = self._get_gcs_bucket()
+        if bucket is None:
+            return
+        blob = bucket.blob(GCS_OPS_BLOB)
+        if blob.exists():
+            OPS_TELEMETRY_PATH.parent.mkdir(parents=True, exist_ok=True)
+            blob.download_to_filename(str(OPS_TELEMETRY_PATH))
+
+    def _gcs_push_ops(self) -> None:
+        bucket = self._get_gcs_bucket()
+        if bucket is None or not OPS_TELEMETRY_PATH.exists():
+            return
+        bucket.blob(GCS_OPS_BLOB).upload_from_filename(str(OPS_TELEMETRY_PATH))
+
+    # --- Operations, Guardrails & Token Tracking ---
+    @staticmethod
+    def _load_ops_data() -> dict[str, Any]:
+        if OPS_TELEMETRY_PATH.exists():
+            try:
+                return json.loads(OPS_TELEMETRY_PATH.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        return {"incidents": [], "events": []}
+
+    def _save_ops_data(self) -> None:
+        OPS_TELEMETRY_PATH.parent.mkdir(parents=True, exist_ok=True)
+        OPS_TELEMETRY_PATH.write_text(json.dumps(self.ops_data, indent=2), encoding="utf-8")
+        self._gcs_push_ops()
+
+    def total_shift_tokens(self) -> int:
+        return sum(int(e.get("tokens", 0)) for e in self.ops_data.get("events", []))
+
+    def record_ops_event(
+        self,
+        badge_id: str,
+        event_type: str,
+        model: str = "none",
+        tokens: int = 0,
+        incident_id: str | None = None,
+        note: str = "",
+    ) -> None:
+        tech = TECHNICIAN_ROSTER.get(badge_id, {"name": badge_id, "tier": "L1 Operator"})
+        self.ops_data.setdefault("events", []).append(
+            {
+                "timestamp": datetime.now().isoformat(timespec="seconds"),
+                "badge_id": badge_id,
+                "tech_name": tech["name"],
+                "tier": tech["tier"],
+                "event_type": event_type,
+                "model": model,
+                "tokens": int(tokens),
+                "incident_id": incident_id or self.active_incident_id or "",
+                "note": note[:160],
+            }
+        )
+        self._save_ops_data()
+
+    def check_guardrails(self, badge_id: str, text: str, has_image: bool) -> tuple[bool, str]:
+        """0-token shop-floor guardrail against frivolous prompts, spam, and budget overrun."""
+        clean = (text or "").strip()
+        if not clean and not has_image:
+            return False, "Please select a symptom, describe the packaging issue, or attach a defect photo."
+
+        if len(clean) < 3 and not has_image:
+            self.record_ops_event(badge_id, "blocked_frivolous", note=f"Too short: {clean}")
+            return False, "Blocked (0 tokens spent): Message is too short to diagnose."
+
+        words = {w.strip(".,!?()[]{}:;\"'").lower() for w in clean.split()}
+        if not has_image:
+            if words & OFF_TOPIC_KEYWORDS and not (words & DOMAIN_KEYWORDS):
+                self.record_ops_event(badge_id, "blocked_frivolous", note=f"Off-topic: {clean}")
+                return (
+                    False,
+                    "Blocked by Shop-Floor Guardrail (0 tokens spent): Only Sigmation packaging, equipment, PPQ, and 3C queries are permitted.",
+                )
+
+        # Hourly per-technician rate limit
+        now = datetime.now()
+        recent_calls = 0
+        for ev in self.ops_data.get("events", []):
+            if ev.get("badge_id") == badge_id and ev.get("event_type") == "ai_call":
+                try:
+                    dt = datetime.fromisoformat(ev["timestamp"])
+                    if (now - dt).total_seconds() <= 3600:
+                        recent_calls += 1
+                except Exception:
+                    pass
+        if recent_calls >= MAX_CALLS_PER_TECH_PER_HOUR:
+            self.record_ops_event(badge_id, "rate_limited", note="Hourly call cap reached")
+            return (
+                False,
+                f"Rate limit reached ({MAX_CALLS_PER_TECH_PER_HOUR} AI calls/hour for {badge_id}). Escalate to Lead Tech or use Tier-0 check.",
+            )
+
+        if self.total_shift_tokens() >= self.shift_token_budget:
+            return (
+                False,
+                f"Shift token budget ({self.shift_token_budget:,} tokens) reached. Manager override required in Operations tab.",
+            )
+
+        return True, "OK"
+
+    def run_tier0_check(self, symptom_hint: str = "") -> dict[str, Any]:
+        """Zero-token deterministic check against Sigmation PPQ limits and Status-4 3C history."""
+        anomalies = []
+        quick_fixes = []
+        targets = {
+            "pressure_bar": (3.5, "Adjust pneumatic regulator back to 3.5 bar (PPQ: 3.0–4.0 bar)."),
+            "tank_temp_c": (160.0, "Set glue tank temperature back to 160°C (PPQ: 155–165°C)."),
+            "hose_temp_c": (165.0, "Set heated hose temperature back to 165°C (PPQ: 160–170°C)."),
+            "nozzle_temp_c": (170.0, "Set nozzle temperature back to 170°C (PPQ: 165–175°C)."),
+            "holding_time_s": (0.8, "Adjust flap compression holding time into 0.2–1.5 s window (nominal 0.8 s)."),
+        }
+        for key, (low, high, unit) in PPQ_LIMITS.items():
+            val = self.telemetry.get(key, (low + high) / 2)
+            if not (low <= val <= high):
+                direction = "LOW" if val < low else "HIGH"
+                anomalies.append(f"{key} is {direction}: {val} {unit} (PPQ: {low}–{high} {unit})")
+                quick_fixes.append(targets[key][1])
+
+        verified_matches = []
+        if symptom_hint.strip() and self.three_c_rows:
+            kws = [k.lower() for k in symptom_hint.split() if len(k) > 2]
+            for r in self.three_c_rows:
+                if r.get("Status") == "4":
+                    blob = f"{r.get('Part', '')} {r.get('Concern', '')} {r.get('Cause', '')}".lower()
+                    if any(k in blob for k in kws):
+                        verified_matches.append(
+                            {
+                                "Part": r.get("Part", ""),
+                                "Concern": r.get("Concern", ""),
+                                "Verified Cause": r.get("Cause", ""),
+                                "Proven Countermeasure": r.get("Countermeasure", ""),
+                            }
+                        )
+                        if len(verified_matches) >= 3:
+                            break
+
+        return {
+            "tokens_used": 0,
+            "anomalies": anomalies,
+            "quick_fixes": quick_fixes,
+            "verified_3c_matches": verified_matches,
+        }
+
+    def ensure_active_incident(self, badge_id: str, part: str, concern: str, row_3c: int | None = None) -> str:
+        tech = TECHNICIAN_ROSTER.get(badge_id, {"name": badge_id, "tier": "L1 Operator"})
+        if self.active_incident_id:
+            for inc in self.ops_data.get("incidents", []):
+                if inc["incident_id"] == self.active_incident_id and inc["status"] != "4":
+                    if row_3c and not inc.get("row_3c"):
+                        inc["row_3c"] = row_3c
+                    self._save_ops_data()
+                    return self.active_incident_id
+
+        inc_id = f"INC-{len(self.ops_data.get('incidents', [])) + 1:03d}"
+        self.active_incident_id = inc_id
+        self.ops_data.setdefault("incidents", []).append(
+            {
+                "incident_id": inc_id,
+                "timestamp": datetime.now().isoformat(timespec="seconds"),
+                "row_3c": row_3c or 0,
+                "part": part,
+                "concern": concern[:120],
+                "raised_by_badge": badge_id,
+                "raised_by_name": tech["name"],
+                "raised_by_tier": tech["tier"],
+                "closed_by_badge": "",
+                "closed_by_name": "",
+                "status": "3",
+                "ai_turns": 0,
+                "retry_count": 0,
+                "escalated": False,
+                "first_time_fix": False,
+                "prompt_tokens": 0,
+                "output_tokens": 0,
+                "total_tokens": 0,
+                "models_used": [],
+            }
+        )
+        self._save_ops_data()
+        return inc_id
+
+    def attach_tokens_to_incident(
+        self,
+        badge_id: str,
+        model: str,
+        prompt_tokens: int,
+        output_tokens: int,
+        total_tokens: int,
+        is_retry: bool = False,
+        escalated: bool = False,
+    ) -> None:
+        inc_id = self.ensure_active_incident(badge_id, "Packaging Line", "Active troubleshooting session")
+        for inc in self.ops_data.get("incidents", []):
+            if inc["incident_id"] == inc_id:
+                inc["ai_turns"] = int(inc.get("ai_turns", 0)) + 1
+                if is_retry:
+                    inc["retry_count"] = int(inc.get("retry_count", 0)) + 1
+                if escalated:
+                    inc["escalated"] = True
+                inc["prompt_tokens"] = int(inc.get("prompt_tokens", 0)) + int(prompt_tokens)
+                inc["output_tokens"] = int(inc.get("output_tokens", 0)) + int(output_tokens)
+                inc["total_tokens"] = int(inc.get("total_tokens", 0)) + int(total_tokens)
+                if model not in inc.get("models_used", []):
+                    inc.setdefault("models_used", []).append(model)
+                break
+        self.record_ops_event(
+            badge_id=badge_id,
+            event_type="ai_call",
+            model=model,
+            tokens=total_tokens,
+            incident_id=inc_id,
+            note="Retry step" if is_retry else "Diagnosis / follow-up",
+        )
+        if escalated:
+            self.record_ops_event(badge_id, "escalation", model=model, tokens=0, incident_id=inc_id, note="Escalated to L2/L3")
+
+    def mark_incident_closed(self, badge_id: str, row_3c: int | None = None) -> None:
+        tech = TECHNICIAN_ROSTER.get(badge_id, {"name": badge_id, "tier": "L1 Operator"})
+        target = None
+        for inc in reversed(self.ops_data.get("incidents", [])):
+            if (row_3c and inc.get("row_3c") == row_3c) or (inc["incident_id"] == self.active_incident_id):
+                target = inc
+                break
+        if target is not None:
+            target["status"] = "4"
+            target["closed_by_badge"] = badge_id
+            target["closed_by_name"] = tech["name"]
+            target["first_time_fix"] = int(target.get("retry_count", 0)) == 0 and not target.get("escalated", False)
+            self._save_ops_data()
+        self.record_ops_event(badge_id, "closed_fix", incident_id=target["incident_id"] if target else "", note=f"Closed row {row_3c or ''}")
+        self.active_incident_id = None
 
     # --- Persistent Background Knowledge Repository ---
     @staticmethod
@@ -511,19 +776,19 @@ def build_agent_tools(ctx: PackagingContext, call_log: list[dict[str, Any]]):
         return result
 
     def get_ppq_specifications(query: str = "all") -> dict[str, Any]:
-        """Return the loaded PPQ report / background Office & PDF documents.
+        """Return a token-lean excerpt of the loaded PPQ report / background Office & PDF documents.
 
         Args:
-            query: Optional keyword or section to focus on (e.g. 'glue', 'holding time', 'all').
+            query: Keyword or section to focus on (e.g. 'glue', 'holding time', 'tear').
         """
         text = ctx.ppq_text
-        if query and query.lower() != "all" and len(text) > 12000:
+        if query and query.lower() != "all" and len(text) > 4000:
             keywords = [k.strip().lower() for k in query.split() if k.strip()]
             chunks = text.split("\n\n")
             matched = [c for c in chunks if any(k in c.lower() for k in keywords)]
-            excerpt = "\n\n".join(matched[:15]) if matched else text[:12000]
+            excerpt = "\n\n".join(matched[:6])[:4500] if matched else text[:4000]
         else:
-            excerpt = text[:16000]
+            excerpt = text[:4500]
 
         return _record(
             "get_ppq_specifications",
@@ -574,7 +839,7 @@ def build_agent_tools(ctx: PackagingContext, call_log: list[dict[str, Any]]):
             {"logs": logs[-limit:]},
         )
 
-    def search_3c_history(query: str = "all", limit: int = 10) -> dict[str, Any]:
+    def search_3c_history(query: str = "all", limit: int = 5) -> dict[str, Any]:
         """Search the live-synced 3C (Concern, Cause, Countermeasure) Excel single source of truth.
         Automatically reloads from disk to pick up manual engineer updates and prioritizes Status 4 (verified) fixes.
 
@@ -649,6 +914,14 @@ def build_agent_tools(ctx: PackagingContext, call_log: list[dict[str, Any]]):
             action_by=action_by,
             status=status,
         )
+        ctx.ensure_active_incident(
+            badge_id=ctx.active_badge_id,
+            part=part,
+            concern=concern,
+            row_3c=res_3c.get("row"),
+        )
+        if str(status) == "4":
+            ctx.mark_incident_closed(ctx.active_badge_id, row_3c=res_3c.get("row"))
 
         # Also mirror in local shift log
         logs = json.loads(LOGS_PATH.read_text(encoding="utf-8")) if LOGS_PATH.exists() else []
@@ -705,6 +978,8 @@ def build_agent_tools(ctx: PackagingContext, call_log: list[dict[str, Any]]):
             updated_cause=updated_cause,
             updated_countermeasure=updated_countermeasure,
         )
+        if str(status) == "4":
+            ctx.mark_incident_closed(ctx.active_badge_id, row_3c=row_number)
         return _record(
             "update_3c_status",
             {
