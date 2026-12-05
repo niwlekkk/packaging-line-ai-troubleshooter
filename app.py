@@ -1,5 +1,10 @@
+import base64
+import html
+import io
 import json
 import os
+import re
+from datetime import datetime
 
 import streamlit as st
 from dotenv import load_dotenv
@@ -60,6 +65,7 @@ def init_state() -> None:
             {
                 "sender": "Line-A AI Bot",
                 "is_bot": True,
+                "time": datetime.now().strftime("%H:%M"),
                 "text": "👋 Line-A Packaging Bot online. Post a photo or `!fix <issue>` — I'll check PPQ & 3C, tailor steps to your skill tier, and auto-log to 3C.",
             }
         ]
@@ -362,36 +368,116 @@ with tab_dashboard:
                 st.rerun()
 
 # =====================================================================
-# TAB 2: WhatsApp Group Simulator (Mapped to Technician Badges)
+# TAB 2: WhatsApp Group Simulator (Authentic WhatsApp UI)
 # =====================================================================
-with tab_whatsapp:
-    st.subheader("💬 Line-A Technicians — WhatsApp Group (Live AI)")
-    st.caption(
-        "Simulates your factory WhatsApp group with skill-tier guardrails, frivolous-prompt blocking, "
-        "smart model routing, and automatic `Raise By` / `Closed By` 3C tracking."
-    )
+def _pil_to_data_uri(img: Image.Image) -> str:
+    thumb = img.copy()
+    thumb.thumbnail((420, 420), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    thumb.convert("RGB").save(buf, format="JPEG", quality=82)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/jpeg;base64,{b64}"
 
-    wa_left, wa_right = st.columns([1.4, 1], gap="large")
+
+def _wa_format_text(raw: str) -> str:
+    safe = html.escape(raw)
+    safe = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", safe)
+    safe = re.sub(r"`([^`]+)`", r"<code style='background:#f0f2f5;padding:1px 4px;border-radius:4px;font-size:12px;'>\1</code>", safe)
+    return safe.replace("\n", "<br>")
+
+
+SENDER_COLORS = {
+    "Alex": "#128C7E",
+    "Mei": "#D97706",
+    "Priya": "#7C3AED",
+    "Sam": "#2563EB",
+}
+
+with tab_whatsapp:
+    wa_left, wa_right = st.columns([1.45, 1], gap="large")
 
     with wa_left:
-        chat_box = st.container(height=450, border=True)
-        with chat_box:
-            for m in st.session_state.wa_messages:
-                role = "assistant" if m.get("is_bot") else "user"
-                avatar = "🤖" if m.get("is_bot") else "👷"
-                with st.chat_message(role, avatar=avatar):
-                    st.markdown(f"**{m['sender']}**")
-                    if m.get("image") is not None:
-                        st.image(m["image"], width=240)
-                    st.markdown(m["text"])
-                    if m.get("usage"):
-                        u = m["usage"]
-                        st.caption(f"⚡ `{u['model']}` • **{u['total_tokens']:,}** tokens")
-                    if m.get("tool_calls"):
-                        with st.expander(f"🔧 Tools used ({len(m['tool_calls'])})"):
-                            st.json(m["tool_calls"])
+        bubbles_html = []
+        for m in st.session_state.wa_messages:
+            is_bot = m.get("is_bot", False)
+            sender_label = html.escape(m.get("sender", "Technician"))
+            ts = html.escape(m.get("time", datetime.now().strftime("%H:%M")))
+            body_html = _wa_format_text(m.get("text", ""))
+
+            img_html = ""
+            if m.get("image_uri"):
+                img_html = (
+                    f"<div style='margin:4px 0 6px 0;'>"
+                    f"<img src='{m['image_uri']}' style='max-width:240px;border-radius:8px;display:block;'/>"
+                    f"</div>"
+                )
+
+            usage_html = ""
+            if m.get("usage"):
+                u = m["usage"]
+                usage_html = (
+                    f"<div style='margin-top:6px;padding-top:4px;border-top:1px solid #ececec;"
+                    f"font-size:11px;color:#667781;'>"
+                    f"⚡ {html.escape(str(u['model']))} • {int(u['total_tokens']):,} tokens</div>"
+                )
+
+            if is_bot:
+                bubbles_html.append(
+                    f"<div style='display:flex;justify-content:flex-start;margin-bottom:10px;'>"
+                    f"<div style='background:#FFFFFF;color:#111B21;padding:8px 12px;border-radius:0 10px 10px 10px;"
+                    f"max-width:84%;box-shadow:0 1px 1px rgba(0,0,0,0.12);font-size:13.5px;line-height:1.45;'>"
+                    f"<div style='font-size:12px;font-weight:700;color:#075E54;margin-bottom:3px;'>🤖 {sender_label}</div>"
+                    f"{img_html}<div>{body_html}</div>{usage_html}"
+                    f"<div style='text-align:right;font-size:10.5px;color:#667781;margin-top:4px;'>{ts}</div>"
+                    f"</div></div>"
+                )
+            else:
+                first_name = m.get("sender", "").split(" ")[0]
+                name_color = SENDER_COLORS.get(first_name, "#075E54")
+                bubbles_html.append(
+                    f"<div style='display:flex;justify-content:flex-end;margin-bottom:10px;'>"
+                    f"<div style='background:#DCF8C6;color:#111B21;padding:8px 12px;border-radius:10px 0 10px 10px;"
+                    f"max-width:82%;box-shadow:0 1px 1px rgba(0,0,0,0.12);font-size:13.5px;line-height:1.45;'>"
+                    f"<div style='font-size:12px;font-weight:700;color:{name_color};margin-bottom:3px;'>{sender_label}</div>"
+                    f"{img_html}<div>{body_html}</div>"
+                    f"<div style='text-align:right;font-size:10.5px;color:#667781;margin-top:4px;'>"
+                    f"{ts} <span style='color:#34B7F1;font-weight:700;'>✓✓</span></div>"
+                    f"</div></div>"
+                )
+
+        wa_frame = f"""
+        <div style="border-radius:14px;overflow:hidden;border:1px solid #d1d7db;box-shadow:0 4px 16px rgba(0,0,0,0.08);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
+            <div style="background:#075E54;color:white;padding:12px 16px;display:flex;align-items:center;justify-content:space-between;">
+                <div style="display:flex;align-items:center;gap:12px;">
+                    <div style="width:40px;height:40px;border-radius:50%;background:#128C7E;display:flex;align-items:center;justify-content:center;font-size:20px;">📦</div>
+                    <div>
+                        <div style="font-weight:700;font-size:15px;">Sigmation Line-A Technicians</div>
+                        <div style="font-size:12px;color:#d9fdd3;">Alex, Mei, Priya, Sam, Line-A AI Bot • Online</div>
+                    </div>
+                </div>
+                <div style="font-size:18px;letter-spacing:6px;opacity:0.9;">📹 📞 ⋮</div>
+            </div>
+            <div style="background-color:#ECE5DD;background-image:radial-gradient(#d5cdc3 0.75px, transparent 0.75px);background-size:16px 16px;padding:16px;height:460px;overflow-y:auto;">
+                <div style="text-align:center;margin-bottom:14px;">
+                    <span style="background:#E1F3FB;color:#54656F;font-size:11px;padding:4px 10px;border-radius:8px;box-shadow:0 1px 1px rgba(0,0,0,0.08);">
+                        TODAY • 🔒 End-to-end shop-floor group (AI Guardrails Active)
+                    </span>
+                </div>
+                {''.join(bubbles_html)}
+            </div>
+        </div>
+        """
+        st.markdown(wa_frame, unsafe_allow_html=True)
+
+        # Keep latest bot tool calls inspectable below the phone frame without cluttering chat bubbles
+        bot_msgs_with_tools = [m for m in st.session_state.wa_messages if m.get("tool_calls")]
+        if bot_msgs_with_tools:
+            latest_calls = bot_msgs_with_tools[-1]["tool_calls"]
+            with st.expander(f"🔧 Latest Bot Tool Calls ({len(latest_calls)})"):
+                st.json(latest_calls)
 
     with wa_right:
+        st.markdown("#### 📱 Send Message to Group")
         wa_badge = st.selectbox(
             "Post as Technician Badge",
             options=list(TECHNICIAN_ROSTER.keys()),
@@ -401,22 +487,22 @@ with tab_whatsapp:
         sender = TECHNICIAN_ROSTER[wa_badge]["name"]
 
         wa_photo = st.file_uploader(
-            "Attach package photo (optional, auto-resized <=1024px)",
+            "📎 Attach package photo (auto-resized <=1024px)",
             type=["png", "jpg", "jpeg", "webp"],
             key="wa_photo_uploader",
         )
         wa_pil = Image.open(wa_photo) if wa_photo is not None else None
         if wa_pil is not None:
-            st.image(wa_pil, caption="Attachment preview", width=200)
+            st.image(wa_pil, caption="Photo attachment preview", width=200)
 
         wa_text = st.text_area(
-            "Group message",
-            placeholder="!fix F-Box fiber tear test is below 80% on Line A",
-            height=85,
+            "Message",
+            placeholder="Type a message... e.g. !fix F-Box fiber tear test is below 80% on Line A",
+            height=90,
         )
 
         b1, b2, b3 = st.columns(3)
-        send_wa = b1.button("Send", type="primary", use_container_width=True)
+        send_wa = b1.button("➤ Send", type="primary", use_container_width=True)
         sample_wa = b2.button("Sample `!fix`", use_container_width=True)
         close_wa = b3.button("Sample Close", use_container_width=True)
 
@@ -433,15 +519,22 @@ with tab_whatsapp:
             elif not wa_text.strip() and wa_pil is None:
                 st.warning("Type a message or attach a photo first.")
             else:
+                now_hm = datetime.now().strftime("%H:%M")
                 msg_text = wa_text.strip() or "Please diagnose the attached package photo."
                 st.session_state.wa_messages.append(
-                    {"sender": f"{sender} ({wa_badge})", "is_bot": False, "text": msg_text, "image": wa_pil}
+                    {
+                        "sender": f"{sender} ({wa_badge})",
+                        "is_bot": False,
+                        "time": now_hm,
+                        "text": msg_text,
+                        "image_uri": _pil_to_data_uri(wa_pil) if wa_pil is not None else None,
+                    }
                 )
 
                 clean_text = msg_text[4:].strip() if msg_text.lower().startswith("!fix") else msg_text
                 prompt = f"[WhatsApp Group Message from {sender}]: {clean_text or 'Please diagnose the attached package photo.'}"
 
-                with st.spinner("Line-A AI Bot is checking guardrails & PPQ/3C..."):
+                with st.spinner("Line-A AI Bot is typing..."):
                     agent = get_agent(api_key, model_name, smart_routing)
                     reply, calls = agent.send(prompt, image=wa_pil, badge_id=wa_badge)
                     usage = dict(agent.last_usage)
@@ -450,6 +543,7 @@ with tab_whatsapp:
                     {
                         "sender": "Line-A AI Bot",
                         "is_bot": True,
+                        "time": datetime.now().strftime("%H:%M"),
                         "text": reply,
                         "tool_calls": calls,
                         "usage": usage,
