@@ -14,7 +14,6 @@ from agent import PackagingAgent
 from tools import (
     DEFAULT_3C_PATH,
     FIXED_PPQ_PARAMS,
-    LOGS_PATH,
     PENDING_3C_PATH,
     PPQ_LIMITS,
     TECHNICIAN_ROSTER,
@@ -24,7 +23,7 @@ from tools import (
 load_dotenv()
 
 st.set_page_config(
-    page_title="Packaging Line AI Troubleshooter",
+    page_title="Sigmation Packaging Line AI",
     page_icon="📦",
     layout="wide",
 )
@@ -54,27 +53,37 @@ SCENARIOS = {
     },
 }
 
+SENDER_COLORS = {
+    "Alex": "#128C7E",
+    "Mei": "#D97706",
+    "Priya": "#7C3AED",
+    "Sam": "#2563EB",
+}
+
 
 def init_state() -> None:
     if "ctx" not in st.session_state:
         st.session_state.ctx = PackagingContext()
-    if "messages" not in st.session_state:
-        st.session_state.messages = []
     if "wa_messages" not in st.session_state:
         st.session_state.wa_messages = [
             {
                 "sender": "Line-A AI Bot",
                 "is_bot": True,
                 "time": datetime.now().strftime("%H:%M"),
-                "text": "👋 Line-A Packaging Bot online. Post a photo or `!fix <issue>` — I'll check PPQ & 3C, tailor steps to your skill tier, and auto-log to 3C.",
+                "text": (
+                    "👋 **Sigmation Line-A Bot** online.\n"
+                    "Select a **Part + Symptom** on the right (or attach a photo) and tap:\n"
+                    "• `⚡ !check` for an instant **0-token** PPQ & 3C check\n"
+                    "• `🔍 !fix` for full AI visual/root-cause diagnosis & auto-3C logging"
+                ),
             }
         ]
     if "agent" not in st.session_state:
         st.session_state.agent = None
     if "agent_key_model" not in st.session_state:
         st.session_state.agent_key_model = None
-    if "tier0_result" not in st.session_state:
-        st.session_state.tier0_result = None
+    if "last_scenario" not in st.session_state:
+        st.session_state.last_scenario = "Custom / Manual"
 
 
 def get_agent(api_key: str, model: str, smart_routing: bool) -> PackagingAgent:
@@ -90,34 +99,37 @@ def get_agent(api_key: str, model: str, smart_routing: bool) -> PackagingAgent:
     return st.session_state.agent
 
 
+def _pil_to_data_uri(img: Image.Image) -> str:
+    thumb = img.copy()
+    thumb.thumbnail((420, 420), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    thumb.convert("RGB").save(buf, format="JPEG", quality=82)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/jpeg;base64,{b64}"
+
+
+def _wa_format_text(raw: str) -> str:
+    safe = html.escape(raw)
+    safe = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", safe)
+    safe = re.sub(
+        r"`([^`]+)`",
+        r"<code style='background:#f0f2f5;padding:1px 4px;border-radius:4px;font-size:12px;'>\1</code>",
+        safe,
+    )
+    safe = re.sub(
+        r"(@(?:Priya \(Lead Tech\)|Sam \(Process Eng\)|Priya|Sam))",
+        r"<span style='color:#027EB5;font-weight:700;'>\1</span>",
+        safe,
+    )
+    return safe.replace("\n", "<br>")
+
+
 init_state()
 ctx: PackagingContext = st.session_state.ctx
 
-# --- Sidebar: Technician Roster, Token Optimizer, Docs & 3C ---
+# --- Compact Sidebar: Model Optimizer, Demo Preset & Reset ---
 with st.sidebar:
-    st.header("👷 Technician Sign-In")
-    badge_options = list(TECHNICIAN_ROSTER.keys())
-    active_badge = st.selectbox(
-        "Active Badge",
-        options=badge_options,
-        format_func=lambda b: f"{b} — {TECHNICIAN_ROSTER[b]['name']} [{TECHNICIAN_ROSTER[b]['tier']}]",
-    )
-    ctx.active_badge_id = active_badge
-
-    require_pin = st.checkbox("Enforce Badge PIN", value=False)
-    pin_ok = True
-    if require_pin:
-        entered_pin = st.text_input(
-            "Enter 4-digit PIN",
-            type="password",
-            help="Demo PINs: OP-101=1111, OP-102=1112, TC-204=2222, EN-309=3333",
-        )
-        pin_ok = entered_pin == TECHNICIAN_ROSTER[active_badge]["pin"]
-        if not pin_ok:
-            st.warning("Enter valid badge PIN to unlock AI calls.")
-
-    st.divider()
-    st.header("⚡ Model & Token Optimizer")
+    st.header("⚡ AI & Token Optimizer")
     api_key = st.text_input(
         "Gemini API Key",
         value=os.getenv("GEMINI_API_KEY", ""),
@@ -136,7 +148,7 @@ with st.sidebar:
         index=0,
     )
     smart_routing = st.checkbox(
-        "Smart Routing (use flash-lite for closures/follow-ups)",
+        "Smart Routing (`flash-lite` for follow-ups/closures)",
         value=True,
     )
     used_tokens = ctx.total_shift_tokens()
@@ -144,66 +156,25 @@ with st.sidebar:
     st.progress(budget_pct, text=f"Shift Tokens: {used_tokens:,} / {ctx.shift_token_budget:,}")
 
     st.divider()
-    st.header("📄 Background Knowledge Repo")
-    st.caption("Saved permanently in `data/knowledge_base/`")
-    uploaded_docs = st.file_uploader(
-        "Add PPQ / SOPs / Manuals (DOCX, PPTX, PDF, MD, TXT)",
-        type=["docx", "pptx", "pdf", "md", "txt"],
-        accept_multiple_files=True,
+    st.header("🎬 Demo Machine Preset")
+    selected_scenario = st.selectbox(
+        "Simulate machine state",
+        list(SCENARIOS.keys()),
+        help="Quickly simulate out-of-spec telemetry (fine-tune sliders in Tab 2).",
     )
-    if uploaded_docs:
-        if st.button("💾 Save Uploaded Docs to Repo", use_container_width=True):
-            msg = ctx.save_background_documents([(f.name, f.getvalue()) for f in uploaded_docs])
-            st.success(msg)
-            st.rerun()
-
-    saved_files = sorted(ctx.docs_by_name.keys())
-    if saved_files:
-        for fname in saved_files:
-            c_name, c_del = st.columns([4, 1])
-            c_name.caption(f"📄 `{fname}`")
-            if c_del.button("✕", key=f"del_{fname}", help=f"Remove {fname}"):
-                ctx.remove_knowledge_doc(fname)
-                st.rerun()
-    else:
-        st.caption("Using default `sample_ppq_spec.md`")
+    if selected_scenario != st.session_state.last_scenario:
+        st.session_state.last_scenario = selected_scenario
+        if SCENARIOS[selected_scenario] is not None:
+            for k, v in SCENARIOS[selected_scenario].items():
+                ctx.telemetry[k] = v
 
     st.divider()
-    st.header("📊 3C Single Source of Truth")
-    three_c_path_input = st.text_input(
-        "Live 3C Excel Path (.xlsx)",
-        value=str(ctx.three_c_path or DEFAULT_3C_PATH),
-    )
-    b_load_3c, b_reload_3c = st.columns(2)
-    if b_load_3c.button("Connect Path", use_container_width=True):
-        st.info(ctx.set_3c_path(three_c_path_input))
-    if b_reload_3c.button("🔄 Reload 3C", use_container_width=True):
-        st.info(ctx.reload_3c_from_disk(force=True))
-
-    total_3c = len(ctx.three_c_rows)
-    verified_3c = sum(1 for r in ctx.three_c_rows if r.get("Status") == "4")
     st.caption(
-        f"Active: `{ctx.three_c_source_name}` — "
-        f"**{total_3c}** rows (**{verified_3c}** verified Status 4)"
+        f"📄 Docs loaded: `{ctx.ppq_source_name}`\n\n"
+        f"📊 3C rows: **{len(ctx.three_c_rows)}** "
+        f"(**{sum(1 for r in ctx.three_c_rows if r.get('Status') == '4')}** Status 4)"
     )
-
-    if PENDING_3C_PATH.exists():
-        pending_items = json.loads(PENDING_3C_PATH.read_text(encoding="utf-8"))
-        if pending_items:
-            st.warning(f"{len(pending_items)} 3C row(s) queued (Excel was open).")
-            if st.button("⬆️ Sync Pending to 3C Excel", use_container_width=True):
-                st.info(ctx.sync_pending_3c())
-                st.rerun()
-
-    st.divider()
-    st.header("🎬 Demo Presets")
-    selected_scenario = st.selectbox("Load machine state", list(SCENARIOS.keys()))
-    if SCENARIOS[selected_scenario] is not None:
-        for k, v in SCENARIOS[selected_scenario].items():
-            ctx.telemetry[k] = v
-
-    if st.button("Reset Conversation", use_container_width=True):
-        st.session_state.messages = []
+    if st.button("🔄 Reset WhatsApp Chat", use_container_width=True):
         st.session_state.wa_messages = [st.session_state.wa_messages[0]]
         if st.session_state.agent is not None:
             st.session_state.agent.reset_context()
@@ -211,192 +182,40 @@ with st.sidebar:
         st.rerun()
 
 # --- Main Header ---
-st.title("📦 Sigmation Packaging Line AI Troubleshooter")
+st.title("📦 Sigmation Packaging Line — AI Operations Hub")
 st.caption(
-    f"Signed in as **{TECHNICIAN_ROSTER[active_badge]['name']}** (`{TECHNICIAN_ROSTER[active_badge]['tier']}`) "
-    "— Grounded in Sigmation PPQ specs & live 3C Single Source of Truth."
+    "**Technicians** troubleshoot exclusively via **WhatsApp** (Tab 1) • "
+    "**Engineers & Managers** manage telemetry, knowledge uploads, 3C Single Source of Truth, and token KPIs (Tabs 2–4)."
 )
 
-tab_dashboard, tab_whatsapp, tab_3c, tab_manager = st.tabs(
+tab_whatsapp, tab_eng, tab_3c, tab_manager = st.tabs(
     [
-        "🔧 Line Dashboard & Agent",
-        "💬 WhatsApp Group Simulator",
+        "💬 Technician WhatsApp (Frontline)",
+        "🎛️ Telemetry & Knowledge Upload",
         "📚 3C Single Source of Truth",
         "📈 Manager & Token Analytics",
     ]
 )
 
-# =====================================================================
-# TAB 1: Line Dashboard & Guided Technician Agent
-# =====================================================================
-with tab_dashboard:
-    left_col, right_col = st.columns([1, 1.35], gap="large")
-
-    with left_col:
-        st.subheader("1. Package Defect Sample")
-        input_mode = st.radio("Image source", ["Upload Photo", "Use Camera"], horizontal=True)
-        uploaded_img = (
-            st.file_uploader("Upload defect image (auto-resized <=1024px)", type=["png", "jpg", "jpeg", "webp"])
-            if input_mode == "Upload Photo"
-            else st.camera_input("Capture package photo")
-        )
-        pil_image = Image.open(uploaded_img) if uploaded_img is not None else None
-        if pil_image is not None:
-            st.image(pil_image, caption=f"Sample ({pil_image.size[0]}×{pil_image.size[1]} px)", use_container_width=True)
-
-        st.subheader("2. Sigmation Machine Telemetry (PPQ)")
-        t = ctx.telemetry
-        t["pressure_bar"] = st.slider(
-            "Pressure (bar) — PPQ: 3.5 ± 0.5 bar", 2.0, 5.0, float(t.get("pressure_bar", 3.5)), 0.1
-        )
-        t["tank_temp_c"] = st.slider(
-            "Tank Temperature (°C) — PPQ: 160 ± 5°C", 140.0, 185.0, float(t.get("tank_temp_c", 160.0)), 1.0
-        )
-        t["hose_temp_c"] = st.slider(
-            "Hose Temperature (°C) — PPQ: 165 ± 5°C", 145.0, 190.0, float(t.get("hose_temp_c", 165.0)), 1.0
-        )
-        t["nozzle_temp_c"] = st.slider(
-            "Nozzle Temperature (°C) — PPQ: 170 ± 5°C", 150.0, 195.0, float(t.get("nozzle_temp_c", 170.0)), 1.0
-        )
-        t["holding_time_s"] = st.slider(
-            "Holding Time (s) — PPQ: 0.2 – 1.5 s", 0.0, 2.5, float(t.get("holding_time_s", 0.8)), 0.1
-        )
-        st.caption(
-            f"Fixed PPQ parameters: Conveyor Speed = `{FIXED_PPQ_PARAMS['conveyor_speed']}` | "
-            f"Nozzle Size = `{FIXED_PPQ_PARAMS['nozzle_size_mm']} mm`"
-        )
-
-        out_of_spec = []
-        for k, (low, high, unit) in PPQ_LIMITS.items():
-            val = t.get(k, (low + high) / 2)
-            if not (low <= val <= high):
-                out_of_spec.append(f"**{k}**: {val} {unit} (PPQ: {low}–{high} {unit})")
-
-        if out_of_spec:
-            st.warning("Out-of-spec parameters detected:\n- " + "\n- ".join(out_of_spec))
-        else:
-            st.success("All telemetry parameters are within PPQ limits.")
-
-    with right_col:
-        st.subheader("3. Guided Triage & AI Assistant")
-
-        g1, g2 = st.columns(2)
-        sel_part = g1.selectbox("Part", ["F-box", "Insert Tray", "Accessory Box", "SIPP Box"])
-        sel_symptom = g2.selectbox(
-            "Observed Symptom",
-            [
-                "Fiber Tear Test < 80%",
-                "Glue Leakage / Stringing",
-                "Insufficient Glue on Closing Flap",
-                "Skewed / Unclosed Flap",
-                "Box Jam / Crash",
-            ],
-        )
-
-        q0, q1, q2, q3 = st.columns(4)
-        quick_prompt = None
-        if q0.button("⚡ 0-Token Check", use_container_width=True, help="Instant deterministic check using 0 LLM tokens"):
-            st.session_state.tier0_result = ctx.run_tier0_check(f"{sel_part} {sel_symptom}")
-            ctx.record_ops_event(active_badge, "tier0_check", model="tier0_deterministic", tokens=0, note=f"{sel_part}: {sel_symptom}")
-        if q1.button("🔍 AI Diagnose", type="primary", use_container_width=True):
-            quick_prompt = (
-                f"Part: {sel_part}. Symptom: {sel_symptom}. "
-                f"Inspect any attached photo and telemetry against PPQ & 3C, and give me my skill-appropriate fix plan."
-            )
-        if q2.button("❌ Step 1 Failed", use_container_width=True):
-            quick_prompt = (
-                f"Step 1 did not resolve the {sel_part} ({sel_symptom}) issue — it is still failing. "
-                f"What is the next hypothesis or escalation?"
-            )
-        if q3.button("✅ Confirm Fixed", use_container_width=True):
-            quick_prompt = (
-                f"Confirmed fixed! {sel_part} ({sel_symptom}) passed checks. "
-                f"Please close our active 3C row as Status 4."
-            )
-
-        if st.session_state.tier0_result is not None:
-            t0 = st.session_state.tier0_result
-            with st.container(border=True):
-                st.markdown("**⚡ Tier-0 Instant Pre-Check (0 Gemini Tokens Used)**")
-                if t0["anomalies"]:
-                    st.markdown("Out-of-spec telemetry:\n- " + "\n- ".join(t0["quick_fixes"]))
-                else:
-                    st.markdown("- All 5 telemetry readings are within PPQ limits — likely mechanical, nozzle clog, or incoming material.")
-                if t0["verified_3c_matches"]:
-                    st.caption("Matching Verified (Status 4) 3C Countermeasures:")
-                    st.dataframe(t0["verified_3c_matches"], use_container_width=True, hide_index=True)
-
-        for msg in st.session_state.messages:
-            with st.chat_message(msg["role"]):
-                st.markdown(msg["content"])
-                if msg.get("usage"):
-                    u = msg["usage"]
-                    st.caption(f"⚡ Model: `{u['model']}` | Tokens: **{u['total_tokens']:,}** (in: {u['prompt_tokens']:,}, out: {u['output_tokens']:,})")
-                if msg.get("tool_calls"):
-                    with st.expander(f"🔧 Agent Tool Calls ({len(msg['tool_calls'])})"):
-                        st.json(msg["tool_calls"])
-
-        user_input = st.chat_input("Or describe the packaging issue...")
-        prompt_to_send = quick_prompt or user_input
-
-        if prompt_to_send:
-            if not pin_ok:
-                st.error("Please enter the valid 4-digit PIN for the selected badge in the sidebar.")
-            elif not api_key:
-                st.error("Please enter your Gemini API Key in the sidebar or `.env` file.")
-            else:
-                st.session_state.messages.append({"role": "user", "content": prompt_to_send})
-                with st.chat_message("user"):
-                    st.markdown(prompt_to_send)
-
-                with st.chat_message("assistant"):
-                    with st.spinner("Running guardrails, routing model, and checking PPQ/3C..."):
-                        agent = get_agent(api_key, model_name, smart_routing)
-                        reply, calls = agent.send(prompt_to_send, image=pil_image, badge_id=active_badge)
-                        usage = dict(agent.last_usage)
-                        st.markdown(reply)
-                        st.caption(
-                            f"⚡ Model: `{usage['model']}` | Tokens: **{usage['total_tokens']:,}** "
-                            f"(in: {usage['prompt_tokens']:,}, out: {usage['output_tokens']:,})"
-                        )
-                        if calls:
-                            with st.expander(f"🔧 Agent Tool Calls ({len(calls)})"):
-                                st.json(calls)
-                st.session_state.messages.append(
-                    {"role": "assistant", "content": reply, "tool_calls": calls, "usage": usage}
-                )
-                st.rerun()
+# Compute current PPQ telemetry anomalies once for status strips
+active_anomalies = []
+for k, (low, high, unit) in PPQ_LIMITS.items():
+    val = ctx.telemetry.get(k, (low + high) / 2)
+    if not (low <= val <= high):
+        active_anomalies.append(f"`{k}={val}{unit}` (PPQ {low}–{high}{unit})")
 
 # =====================================================================
-# TAB 2: WhatsApp Group Simulator (Authentic WhatsApp UI)
+# TAB 1: Technician WhatsApp (All Frontline Interaction & Guided Triage)
 # =====================================================================
-def _pil_to_data_uri(img: Image.Image) -> str:
-    thumb = img.copy()
-    thumb.thumbnail((420, 420), Image.Resampling.LANCZOS)
-    buf = io.BytesIO()
-    thumb.convert("RGB").save(buf, format="JPEG", quality=82)
-    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-    return f"data:image/jpeg;base64,{b64}"
-
-
-def _wa_format_text(raw: str) -> str:
-    safe = html.escape(raw)
-    safe = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", safe)
-    safe = re.sub(r"`([^`]+)`", r"<code style='background:#f0f2f5;padding:1px 4px;border-radius:4px;font-size:12px;'>\1</code>", safe)
-    return safe.replace("\n", "<br>")
-
-
-SENDER_COLORS = {
-    "Alex": "#128C7E",
-    "Mei": "#D97706",
-    "Priya": "#7C3AED",
-    "Sam": "#2563EB",
-}
-
 with tab_whatsapp:
-    wa_left, wa_right = st.columns([1.45, 1], gap="large")
+    wa_left, wa_right = st.columns([1.42, 1], gap="large")
 
     with wa_left:
+        if active_anomalies:
+            st.warning("🟠 **Live Machine Telemetry Alert:** " + " • ".join(active_anomalies))
+        else:
+            st.success("🟢 **Live Machine Telemetry:** All 5 Sigmation PPQ parameters are currently within spec.")
+
         bubbles_html = []
         for m in st.session_state.wa_messages:
             is_bot = m.get("is_bot", False)
@@ -425,7 +244,7 @@ with tab_whatsapp:
                 bubbles_html.append(
                     f"<div style='display:flex;justify-content:flex-start;margin-bottom:10px;'>"
                     f"<div style='background:#FFFFFF;color:#111B21;padding:8px 12px;border-radius:0 10px 10px 10px;"
-                    f"max-width:84%;box-shadow:0 1px 1px rgba(0,0,0,0.12);font-size:13.5px;line-height:1.45;'>"
+                    f"max-width:85%;box-shadow:0 1px 1px rgba(0,0,0,0.12);font-size:13.5px;line-height:1.45;'>"
                     f"<div style='font-size:12px;font-weight:700;color:#075E54;margin-bottom:3px;'>🤖 {sender_label}</div>"
                     f"{img_html}<div>{body_html}</div>{usage_html}"
                     f"<div style='text-align:right;font-size:10.5px;color:#667781;margin-top:4px;'>{ts}</div>"
@@ -457,10 +276,10 @@ with tab_whatsapp:
                 </div>
                 <div style="font-size:18px;letter-spacing:6px;opacity:0.9;">📹 📞 ⋮</div>
             </div>
-            <div style="background-color:#ECE5DD;background-image:radial-gradient(#d5cdc3 0.75px, transparent 0.75px);background-size:16px 16px;padding:16px;height:460px;overflow-y:auto;">
+            <div style="background-color:#ECE5DD;background-image:radial-gradient(#d5cdc3 0.75px, transparent 0.75px);background-size:16px 16px;padding:16px;height:470px;overflow-y:auto;">
                 <div style="text-align:center;margin-bottom:14px;">
                     <span style="background:#E1F3FB;color:#54656F;font-size:11px;padding:4px 10px;border-radius:8px;box-shadow:0 1px 1px rgba(0,0,0,0.08);">
-                        TODAY • 🔒 End-to-end shop-floor group (AI Guardrails Active)
+                        TODAY • 🔒 Shop-Floor WhatsApp Triage (Guardrails & Auto-3C Active)
                     </span>
                 </div>
                 {''.join(bubbles_html)}
@@ -469,7 +288,6 @@ with tab_whatsapp:
         """
         st.markdown(wa_frame, unsafe_allow_html=True)
 
-        # Keep latest bot tool calls inspectable below the phone frame without cluttering chat bubbles
         bot_msgs_with_tools = [m for m in st.session_state.wa_messages if m.get("tool_calls")]
         if bot_msgs_with_tools:
             latest_calls = bot_msgs_with_tools[-1]["tool_calls"]
@@ -477,61 +295,144 @@ with tab_whatsapp:
                 st.json(latest_calls)
 
     with wa_right:
-        st.markdown("#### 📱 Send Message to Group")
-        wa_badge = st.selectbox(
-            "Post as Technician Badge",
-            options=list(TECHNICIAN_ROSTER.keys()),
-            format_func=lambda b: f"{b} — {TECHNICIAN_ROSTER[b]['name']} [{TECHNICIAN_ROSTER[b]['tier']}]",
-            key="wa_badge_select",
-        )
-        sender = TECHNICIAN_ROSTER[wa_badge]["name"]
+        with st.container(border=True):
+            st.markdown("#### 👷 1. Technician Identity")
+            wa_badge = st.selectbox(
+                "Active Badge",
+                options=list(TECHNICIAN_ROSTER.keys()),
+                format_func=lambda b: f"{b} — {TECHNICIAN_ROSTER[b]['name']} [{TECHNICIAN_ROSTER[b]['tier']}]",
+            )
+            ctx.active_badge_id = wa_badge
+            sender = TECHNICIAN_ROSTER[wa_badge]["name"]
 
-        wa_photo = st.file_uploader(
-            "📎 Attach package photo (auto-resized <=1024px)",
-            type=["png", "jpg", "jpeg", "webp"],
-            key="wa_photo_uploader",
-        )
-        wa_pil = Image.open(wa_photo) if wa_photo is not None else None
-        if wa_pil is not None:
-            st.image(wa_pil, caption="Photo attachment preview", width=200)
+            require_pin = st.checkbox("Require 4-digit Badge PIN", value=False)
+            pin_ok = True
+            if require_pin:
+                entered_pin = st.text_input(
+                    "Badge PIN",
+                    type="password",
+                    help="Demo PINs: OP-101=1111, OP-102=1112, TC-204=2222, EN-309=3333",
+                )
+                pin_ok = entered_pin == TECHNICIAN_ROSTER[wa_badge]["pin"]
+                if not pin_ok:
+                    st.warning("Enter valid PIN to send messages.")
 
-        wa_text = st.text_area(
-            "Message",
-            placeholder="Type a message... e.g. !fix F-Box fiber tear test is below 80% on Line A",
-            height=90,
-        )
+        with st.container(border=True):
+            st.markdown("#### 🎯 2. WhatsApp Guided Triage")
+            g1, g2 = st.columns(2)
+            sel_part = g1.selectbox("Part", ["F-box", "Insert Tray", "Accessory Box", "SIPP Box"])
+            sel_symptom = g2.selectbox(
+                "Symptom",
+                [
+                    "Fiber Tear Test < 80%",
+                    "Glue Leakage / Stringing",
+                    "Insufficient Glue on Flap",
+                    "Skewed / Unclosed Flap",
+                    "Box Jam / Crash",
+                ],
+            )
 
-        b1, b2, b3 = st.columns(3)
-        send_wa = b1.button("➤ Send", type="primary", use_container_width=True)
-        sample_wa = b2.button("Sample `!fix`", use_container_width=True)
-        close_wa = b3.button("Sample Close", use_container_width=True)
+            photo_mode = st.radio("Defect Photo (optional)", ["None / Upload", "Snap Camera"], horizontal=True)
+            wa_photo = (
+                st.file_uploader(
+                    "Attach defect photo (auto-resized <=1024px)",
+                    type=["png", "jpg", "jpeg", "webp"],
+                    key="wa_photo_uploader",
+                )
+                if photo_mode == "None / Upload"
+                else st.camera_input("Capture defect photo")
+            )
+            wa_pil = Image.open(wa_photo) if wa_photo is not None else None
+            if wa_pil is not None:
+                st.image(wa_pil, caption="Attached photo", width=180)
 
-        if sample_wa:
-            wa_text = "!fix F-Box fiber tear test is below 80% on Line A — what should I check first?"
-            send_wa = True
-        elif close_wa:
-            wa_text = "!fix Confirmed fixed! Restored setpoints and fiber tear test passed >80%. Please close the 3C row."
-            send_wa = True
+            st.caption("1-Tap WhatsApp Quick Replies:")
+            r1c1, r1c2 = st.columns(2)
+            btn_tier0 = r1c1.button("⚡ !check (0 Tokens)", use_container_width=True, help="Instant PPQ & 3C check using 0 AI tokens")
+            btn_diagnose = r1c2.button("🔍 !fix (AI Diagnose)", type="primary", use_container_width=True)
 
-        if send_wa:
-            if not api_key:
+            r2c1, r2c2 = st.columns(2)
+            btn_failed = r2c1.button("❌ Step 1 Failed", use_container_width=True)
+            btn_closed = r2c2.button("✅ Confirmed Fixed", use_container_width=True)
+
+        with st.container(border=True):
+            custom_text = st.text_input(
+                "Or send custom group message",
+                placeholder="e.g. !fix glue stringing on nozzle 2",
+            )
+            btn_custom = st.button("➤ Send Custom Message", use_container_width=True)
+
+        # --- Handle 0-Token Tier-0 Check directly inside WhatsApp ---
+        if btn_tier0:
+            if not pin_ok:
+                st.error("Invalid Badge PIN.")
+            else:
+                now_hm = datetime.now().strftime("%H:%M")
+                user_msg = f"!check {sel_part} — {sel_symptom}"
+                st.session_state.wa_messages.append(
+                    {"sender": f"{sender} ({wa_badge})", "is_bot": False, "time": now_hm, "text": user_msg}
+                )
+                t0 = ctx.run_tier0_check(f"{sel_part} {sel_symptom}")
+                ctx.record_ops_event(wa_badge, "tier0_check", model="tier0_deterministic", tokens=0, note=f"{sel_part}: {sel_symptom}")
+
+                lines = [f"⚡ **Instant PPQ & 3C Pre-Check** (`{sel_part} — {sel_symptom}`):"]
+                if t0["quick_fixes"]:
+                    lines.append("**Out-of-Spec Telemetry Actions:**")
+                    for qf in t0["quick_fixes"]:
+                        lines.append(f"• {qf}")
+                else:
+                    lines.append("• All 5 Sigmation telemetry parameters are within PPQ limits.")
+
+                if t0["verified_3c_matches"]:
+                    lines.append("\n**Verified (Status 4) 3C History:**")
+                    for m3 in t0["verified_3c_matches"]:
+                        lines.append(f"• **{m3['Concern']}** → Cause: {m3['Verified Cause']} | Fix: {m3['Proven Countermeasure']}")
+                else:
+                    lines.append("• Tap `🔍 !fix (AI Diagnose)` with a photo if deeper analysis is needed.")
+
+                st.session_state.wa_messages.append(
+                    {
+                        "sender": "Line-A AI Bot",
+                        "is_bot": True,
+                        "time": now_hm,
+                        "text": "\n".join(lines),
+                        "usage": {"model": "tier0_deterministic", "total_tokens": 0},
+                    }
+                )
+                st.rerun()
+
+        # --- Handle AI WhatsApp Actions ---
+        outbound_msg = None
+        if btn_diagnose:
+            outbound_msg = f"!fix [{sel_part}] {sel_symptom} — please check telemetry, PPQ & 3C and give my skill-tier action."
+        elif btn_failed:
+            outbound_msg = f"!fix Step 1 did not resolve [{sel_part}] {sel_symptom} — still failing. Next step or escalate?"
+        elif btn_closed:
+            outbound_msg = f"!fix Confirmed fixed! [{sel_part}] {sel_symptom} passed checks. Please close the active 3C row as Status 4."
+        elif btn_custom:
+            outbound_msg = custom_text.strip()
+
+        if outbound_msg is not None:
+            if not pin_ok:
+                st.error("Invalid Badge PIN.")
+            elif not api_key:
                 st.error("Please enter your Gemini API Key in the sidebar or `.env` file.")
-            elif not wa_text.strip() and wa_pil is None:
+            elif not outbound_msg and wa_pil is None:
                 st.warning("Type a message or attach a photo first.")
             else:
                 now_hm = datetime.now().strftime("%H:%M")
-                msg_text = wa_text.strip() or "Please diagnose the attached package photo."
+                display_msg = outbound_msg or "Please diagnose the attached package photo."
                 st.session_state.wa_messages.append(
                     {
                         "sender": f"{sender} ({wa_badge})",
                         "is_bot": False,
                         "time": now_hm,
-                        "text": msg_text,
+                        "text": display_msg,
                         "image_uri": _pil_to_data_uri(wa_pil) if wa_pil is not None else None,
                     }
                 )
 
-                clean_text = msg_text[4:].strip() if msg_text.lower().startswith("!fix") else msg_text
+                clean_text = display_msg[4:].strip() if display_msg.lower().startswith("!fix") else display_msg
                 prompt = f"[WhatsApp Group Message from {sender}]: {clean_text or 'Please diagnose the attached package photo.'}"
 
                 with st.spinner("Line-A AI Bot is typing..."):
@@ -552,13 +453,103 @@ with tab_whatsapp:
                 st.rerun()
 
 # =====================================================================
+# TAB 2: Engineering Control Center — Telemetry & Knowledge Uploads
+# =====================================================================
+with tab_eng:
+    eng_left, eng_right = st.columns([1.05, 1.15], gap="large")
+
+    with eng_left:
+        st.subheader("🎛️ Live Sigmation Machine Telemetry (PPQ)")
+        st.caption("Simulate or monitor live machine sensors read by the WhatsApp AI Agent.")
+        t = ctx.telemetry
+        t["pressure_bar"] = st.slider(
+            "Pressure (bar) — PPQ: 3.5 ± 0.5 bar", 2.0, 5.0, float(t.get("pressure_bar", 3.5)), 0.1
+        )
+        t["tank_temp_c"] = st.slider(
+            "Tank Temperature (°C) — PPQ: 160 ± 5°C", 140.0, 185.0, float(t.get("tank_temp_c", 160.0)), 1.0
+        )
+        t["hose_temp_c"] = st.slider(
+            "Hose Temperature (°C) — PPQ: 165 ± 5°C", 145.0, 190.0, float(t.get("hose_temp_c", 165.0)), 1.0
+        )
+        t["nozzle_temp_c"] = st.slider(
+            "Nozzle Temperature (°C) — PPQ: 170 ± 5°C", 150.0, 195.0, float(t.get("nozzle_temp_c", 170.0)), 1.0
+        )
+        t["holding_time_s"] = st.slider(
+            "Holding Time (s) — PPQ: 0.2 – 1.5 s", 0.0, 2.5, float(t.get("holding_time_s", 0.8)), 0.1
+        )
+        st.caption(
+            f"Fixed PPQ parameters: Conveyor Speed = `{FIXED_PPQ_PARAMS['conveyor_speed']}` | "
+            f"Nozzle Size = `{FIXED_PPQ_PARAMS['nozzle_size_mm']} mm`"
+        )
+
+        out_of_spec = []
+        for k, (low, high, unit) in PPQ_LIMITS.items():
+            val = t.get(k, (low + high) / 2)
+            if not (low <= val <= high):
+                out_of_spec.append(f"**{k}**: {val} {unit} (PPQ: {low}–{high} {unit})")
+
+        if out_of_spec:
+            st.warning("Out-of-spec parameters detected:\n- " + "\n- ".join(out_of_spec))
+        else:
+            st.success("All telemetry parameters are within Sigmation PPQ limits.")
+
+    with eng_right:
+        st.subheader("📄 Background Knowledge Repository")
+        st.caption(
+            "Upload sanitized PPQ reports, Work Instructions, and SOPs (`.docx`, `.pptx`, `.pdf`, `.md`, `.txt`). "
+            "Saved permanently to `data/knowledge_base/` and synced to Cloud Storage."
+        )
+        uploaded_docs = st.file_uploader(
+            "Upload Office / PDF Documents",
+            type=["docx", "pptx", "pdf", "md", "txt"],
+            accept_multiple_files=True,
+        )
+        if uploaded_docs:
+            if st.button("💾 Save Uploaded Docs to Knowledge Repo", type="primary", use_container_width=True):
+                msg = ctx.save_background_documents([(f.name, f.getvalue()) for f in uploaded_docs])
+                st.success(msg)
+                st.rerun()
+
+        saved_files = sorted(ctx.docs_by_name.keys())
+        if saved_files:
+            st.markdown("**Active Repository Files:**")
+            for fname in saved_files:
+                c_name, c_del = st.columns([5, 1])
+                c_name.markdown(f"- 📄 `{fname}` ({len(ctx.docs_by_name[fname]):,} chars)")
+                if c_del.button("Remove", key=f"del_{fname}"):
+                    ctx.remove_knowledge_doc(fname)
+                    st.rerun()
+        else:
+            st.info("No custom files uploaded yet — currently using built-in `sample_ppq_spec.md`.")
+
+        st.divider()
+        st.subheader("📊 3C Excel File Connection")
+        three_c_path_input = st.text_input(
+            "Live 3C Workbook Path (.xlsx)",
+            value=str(ctx.three_c_path or DEFAULT_3C_PATH),
+        )
+        b_load_3c, b_reload_3c = st.columns(2)
+        if b_load_3c.button("Connect 3C Path", use_container_width=True):
+            st.info(ctx.set_3c_path(three_c_path_input))
+        if b_reload_3c.button("🔄 Reload 3C from Disk / GCS", use_container_width=True):
+            st.info(ctx.reload_3c_from_disk(force=True))
+
+        if PENDING_3C_PATH.exists():
+            pending_items = json.loads(PENDING_3C_PATH.read_text(encoding="utf-8"))
+            if pending_items:
+                st.warning(f"{len(pending_items)} 3C row(s) queued while Excel was open.")
+                if st.button("⬆️ Sync Pending Rows to 3C Excel", use_container_width=True):
+                    st.info(ctx.sync_pending_3c())
+                    st.rerun()
+
+# =====================================================================
 # TAB 3: 3C Single Source of Truth
 # =====================================================================
 with tab_3c:
     st.subheader("📚 3C Sigmation — Live Single Source of Truth")
     st.caption(
-        "Both AI-logged fixes (Status 3: pending confirmation) and manual engineer updates in Excel "
-        "(Status 4: verified effective) live in the same `3C Sigmation` sheet."
+        "Technicians raise & close issues via WhatsApp (auto-populating `Raise By`, `Action by`, and `Status 3/4`), "
+        "while engineers review and refine countermeasures directly in Excel."
     )
 
     c1, c2, c3, c4 = st.columns(4)
@@ -588,7 +579,7 @@ with tab_3c:
 with tab_manager:
     st.subheader("📈 Factory Manager — Technician Recovery & Token Governance")
     st.caption(
-        "Tracks recovery effectiveness, first-time fixes, escalations, frivolous-use blocks, "
+        "Tracks technician recovery outcomes, first-time fixes, escalations, frivolous-use blocks, "
         "and exact Gemini token consumption per incident and per technician."
     )
 
@@ -623,7 +614,10 @@ with tab_manager:
         ai_calls = sum(1 for e in user_events if e.get("event_type") == "ai_call")
         user_tokens = sum(int(e.get("tokens", 0)) for e in user_events)
         blocked_u = sum(1 for e in user_events if e.get("event_type") in ("blocked_frivolous", "rate_limited"))
-        involved = max(1, len({i["incident_id"] for i in incidents if i.get("raised_by_badge") == badge_id or i.get("closed_by_badge") == badge_id}))
+        involved = max(
+            1,
+            len({i["incident_id"] for i in incidents if i.get("raised_by_badge") == badge_id or i.get("closed_by_badge") == badge_id}),
+        )
         avg_t = int(user_tokens / involved) if user_tokens > 0 else 0
 
         tech_rows.append(
@@ -654,7 +648,9 @@ with tab_manager:
                 "Raised By": f"{i.get('raised_by_name', '')} ({i.get('raised_by_tier', '')})",
                 "Closed By": i.get("closed_by_name") or "Open (Status 3)",
                 "Status": f"Status {i.get('status', '3')}",
-                "First-Time Fix": "✅ Yes" if i.get("first_time_fix") else ("⏳ Open" if str(i.get("status")) != "4" else "❌ Needed Retry/Escalation"),
+                "First-Time Fix": "✅ Yes"
+                if i.get("first_time_fix")
+                else ("⏳ Open" if str(i.get("status")) != "4" else "❌ Needed Retry/Escalation"),
                 "Retries": i.get("retry_count", 0),
                 "Escalated": "⚠️ Yes" if i.get("escalated") else "No",
                 "Models Used": ", ".join(i.get("models_used", [])),
@@ -664,7 +660,7 @@ with tab_manager:
         ]
         st.dataframe(inc_display, use_container_width=True, hide_index=True)
     else:
-        st.info("No incidents tracked yet — run a diagnosis in Tab 1 or Tab 2 to populate live metrics.")
+        st.info("No incidents tracked yet — run a diagnosis in Tab 1 (WhatsApp) to populate live metrics.")
 
     with st.expander("⚙️ Manager Budget & Governance Controls"):
         new_budget = st.slider(
