@@ -1,0 +1,10 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+whatsapp-bridge/node_modules/
+whatsapp-bridge/.wwebjs_auth/
+whatsapp-bridge/.wwebjs_cache/
+data/pending_3c_sync.json
+**/~$*
+~$*

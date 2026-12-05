@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+whatsapp-bridge/
+data/pending_3c_sync.json
+**/~$*
+~$*
+.git/

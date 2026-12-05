@@ -1,0 +1,36 @@
+[
+  {
+    "timestamp": "2026-12-05T06:30:00",
+    "technician": "Alex M.",
+    "defect_type": "Weak seal on left edge",
+    "root_cause": "Worn PTFE tape on upper sealing jaw",
+    "action_taken": "Replaced PTFE tape and verified carbon impression test"
+  },
+  {
+    "timestamp": "2026-12-04T22:15:00",
+    "technician": "Priya K.",
+    "defect_type": "Label registration drift",
+    "root_cause": "Dust on registration photo-eye sensor",
+    "action_taken": "Cleaned photo-eye lens and recalibrated offset"
+  },
+  {
+    "timestamp": "2026-12-05T13:03:51",
+    "raise_by": "Priya (Lead Tech)",
+    "action_by": "",
+    "part": "Insert Tray",
+    "defect_type": "Insert Tray not formed properly \u2014 pinched/crushed front-left green corner seam and bowed inner side flap",
+    "root_cause": "All live telemetry in PPQ spec (Tank 160\u00b0C, Hose 165\u00b0C, Nozzle 170\u00b0C, Pressure 3.5 bar, Hold 0.8s). Suspected Insert Tray form die / forming guide misalignment, hot-melt glue residue on Delrin/punch, or offset pickup/warped blank.",
+    "action_taken": "Under LOTO & thermal PPE: 1) Clean any stuck glue on Delrin/punch and inspect magazine blanks for warpage; 2) Adjust Insert Tray form die & forming guides with filler gauge (per verified 3C Row 35) and check vacuum pads; 3) Run unformed dispense check for bead position; 4) Verify square forming & >80% fiber tear before releasing to F-Box station.",
+    "3c_status": "3"
+  },
+  {
+    "timestamp": "2026-12-05T13:07:21",
+    "raise_by": "Priya (Lead Tech)",
+    "action_by": "Priya (Lead Tech)",
+    "part": "Insert Tray",
+    "defect_type": "Insert Tray not formed properly \u2014 pinched/crushed front-left green corner seam and bowed inner side flap",
+    "root_cause": "Delrin fouled with accumulated hot-melt glue that had been dispensed during an earlier stoppage without a flat box blank present, causing subsequent Insert Trays to stick and misform (pinched front-left green corner seam and bowed inner side flap). Live glue telemetry was in PPQ spec.",
+    "action_taken": "Cleaned the dried hot-melt glue off the Delrin under LOTO & thermal safety precautions. Verified Insert Tray forming restored. Preventive note: inspect and clean Delrin after any stoppage/empty-cycle glue dispense before restarting production.",
+    "3c_status": "4"
+  }
+]
